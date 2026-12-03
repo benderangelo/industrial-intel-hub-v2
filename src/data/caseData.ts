@@ -1202,7 +1202,44 @@ interface MachineVariantSeed {
   image?: string;
   imageAlt?: string;
   productNote?: string;
+  /** Valores de subsistema próprios da variante. Substituem os do template, chave a chave. */
+  subsystems?: Partial<Record<keyof MachineSubsystems, Record<string, string>>>;
+  /** Notas da aba Visão Geral. Sem isto, a variante herda as notas do template. */
+  overviewNotes?: string[];
 }
+
+const SUBSYSTEM_KEYS: (keyof MachineSubsystems)[] = ["powertrain", "hydraulics", "structure", "cab", "tech"];
+
+/** Sobrepõe, apenas nas chaves que o template já tem, os campos que a seed sempre informa. */
+const deriveVariantSubsystems = (template: MachineSubsystems, seed: MachineVariantSeed): MachineSubsystems => {
+  const fromSeed: Partial<Record<keyof MachineSubsystems, Record<string, string>>> = {
+    powertrain: { Motor: seed.engine, Potência: seed.hp, Transmissão: seed.transmission },
+    structure: { Peso: seed.weightClass },
+  };
+
+  return Object.fromEntries(
+    SUBSYSTEM_KEYS.map((key) => {
+      const base = { ...template[key] };
+      Object.entries(fromSeed[key] ?? {}).forEach(([label, value]) => {
+        if (label in base) base[label] = value;
+      });
+      return [key, { ...base, ...(seed.subsystems?.[key] ?? {}) }];
+    }),
+  ) as unknown as MachineSubsystems;
+};
+
+/** Reescreve nas abas técnicas os specs que vêm dos subsistemas, preservando os extras do template. */
+const applySubsystemsToTabs = (tabs: TechnicalTab[], subsystems: MachineSubsystems, overviewNotes?: string[]): TechnicalTab[] =>
+  tabs.map((tab) => {
+    if (tab.id === "overview" && overviewNotes) return { ...tab, notes: [...overviewNotes] };
+    if (!SUBSYSTEM_KEYS.includes(tab.id as keyof MachineSubsystems)) return tab;
+
+    const values = new Map(specsFromRecord(subsystems[tab.id as keyof MachineSubsystems]).map((spec) => [spec.label, spec.value]));
+    return {
+      ...tab,
+      specs: tab.specs.map((spec) => (values.has(spec.label) ? { ...spec, value: values.get(spec.label)! } : spec)),
+    };
+  });
 
 const copyTechnicalTabs = (tabs: TechnicalTab[]): TechnicalTab[] =>
   tabs.map((tab) => ({
@@ -1212,8 +1249,14 @@ const copyTechnicalTabs = (tabs: TechnicalTab[]): TechnicalTab[] =>
     notes: tab.notes ? [...tab.notes] : undefined,
   }));
 
-const updateSummaryFromSeed = (summary: TechnicalSpecItem[], seed: MachineVariantSeed): TechnicalSpecItem[] =>
-  summary.map((item) => {
+const updateSummaryFromSeed = (
+  summary: TechnicalSpecItem[],
+  seed: MachineVariantSeed,
+  subsystems: MachineSubsystems,
+): TechnicalSpecItem[] => {
+  const subsystemValues = new Map(SUBSYSTEM_KEYS.flatMap((key) => specsFromRecord(subsystems[key]).map((spec) => [spec.label, spec.value] as const)));
+
+  return summary.map((item) => {
     const normalizedLabel = item.label.toLowerCase();
 
     if (normalizedLabel.includes("potência") || normalizedLabel.includes("potencia")) {
@@ -1224,8 +1267,17 @@ const updateSummaryFromSeed = (summary: TechnicalSpecItem[], seed: MachineVarian
       return { ...item, value: seed.weightClass };
     }
 
+    if (normalizedLabel.includes("transmiss")) {
+      return { ...item, value: seed.transmission };
+    }
+
+    if (subsystemValues.has(item.label)) {
+      return { ...item, value: subsystemValues.get(item.label)! };
+    }
+
     return { ...item };
   });
+};
 
 const createMachineVariant = (seed: MachineVariantSeed): CASEMachine => {
   const template = baseCaseMachines.find((machine) => machine.id === seed.templateId);
@@ -1234,8 +1286,11 @@ const createMachineVariant = (seed: MachineVariantSeed): CASEMachine => {
     throw new Error(`Template ${seed.templateId} não encontrado para ${seed.id}`);
   }
 
+  const subsystems = deriveVariantSubsystems(template.subsystems, seed);
+
   return {
     ...template,
+    subsystems,
     id: seed.id,
     model: seed.model,
     category: seed.category ?? template.category,
@@ -1250,10 +1305,24 @@ const createMachineVariant = (seed: MachineVariantSeed): CASEMachine => {
     image: seed.image ?? template.image,
     imageAlt: seed.imageAlt ?? `Imagem de referência do equipamento ${seed.model}`,
     productNote: seed.productNote ?? template.productNote,
-    technicalSummary: updateSummaryFromSeed(template.technicalSummary, seed),
-    technicalTabs: copyTechnicalTabs(template.technicalTabs),
+    technicalSummary: updateSummaryFromSeed(template.technicalSummary, seed, subsystems),
+    technicalTabs: applySubsystemsToTabs(copyTechnicalTabs(template.technicalTabs), subsystems, seed.overviewNotes),
   };
 };
+
+const TO_CONFIRM = "A confirmar (ficha oficial D Series)";
+
+/** Valores comuns às motoniveladoras D Series. Campos sem fonte verificada ficam explícitos como pendentes em vez de herdar a GR935. */
+const dSeriesSubsystems = (traction: string): MachineVariantSeed["subsystems"] => ({
+  powertrain: { Emissões: "DOC + SCRoF (Hi-eSCR2), sem DPF", Tração: traction },
+  hydraulics: { Sistema: TO_CONFIRM, Fluxo: TO_CONFIRM, Pressão: TO_CONFIRM, Comando: "Joysticks eletro-hidráulicos (EH)" },
+  structure: { Chassi: "Articulado, com articulação frontal (crab walk)", Lâmina: TO_CONFIRM, Raio_de_giro: TO_CONFIRM, Articulação: TO_CONFIRM },
+  tech: { Telemática: "SiteConnect 4G", Machine_Control: "2D/3D ready (dual masts)" },
+});
+
+const D_SERIES_OVERVIEW_NOTES = [
+  "Ficha da D Series: motor, transmissão, potência e peso vêm do cadastro da variante. Hidráulica, lâmina e geometria ainda não foram confirmadas na ficha oficial.",
+];
 
 const machineVariants: MachineVariantSeed[] = [
   {
@@ -1679,6 +1748,8 @@ const machineVariants: MachineVariantSeed[] = [
   {
     templateId: "gr935",
     id: "836d",
+    subsystems: dSeriesSubsystems("6x4"),
+    overviewNotes: D_SERIES_OVERVIEW_NOTES,
     model: "CASE 836D",
     hp: "137 HP (VHP 156 HP)",
     powerValue: 156,
@@ -1705,6 +1776,8 @@ const machineVariants: MachineVariantSeed[] = [
   {
     templateId: "gr935",
     id: "836d-awd",
+    subsystems: dSeriesSubsystems("AWD (6x6)"),
+    overviewNotes: D_SERIES_OVERVIEW_NOTES,
     model: "CASE 836D AWD",
     hp: "137 HP (VHP 156 HP)",
     powerValue: 156,
@@ -1731,6 +1804,8 @@ const machineVariants: MachineVariantSeed[] = [
   {
     templateId: "gr935",
     id: "856d",
+    subsystems: dSeriesSubsystems("6x4"),
+    overviewNotes: D_SERIES_OVERVIEW_NOTES,
     model: "CASE 856D",
     hp: "172 HP (VHP 193 HP)",
     powerValue: 193,
@@ -1758,6 +1833,8 @@ const machineVariants: MachineVariantSeed[] = [
   {
     templateId: "gr935",
     id: "856d-awd",
+    subsystems: dSeriesSubsystems("AWD (6x6)"),
+    overviewNotes: D_SERIES_OVERVIEW_NOTES,
     model: "CASE 856D AWD",
     hp: "172 HP (VHP 193 HP)",
     powerValue: 193,
